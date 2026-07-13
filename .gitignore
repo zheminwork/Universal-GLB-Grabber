@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+
+# PyInstaller temporary output
+build/
+
+# Local validation exports
+bilingual_*_validation_*/
+final_validation_*/
+dist/*.glb
+dist/*.gltf
+dist/*.bin
+dist/*.json
+
+# Local editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
