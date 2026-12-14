@@ -1,7 +1,11 @@
+param(
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'release-local')
+)
+
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $entry = Join-Path $root 'universal_glb_grabber.py'
-$dist = Join-Path $root 'dist'
+$dist = $OutputDirectory
 $work = Join-Path $root 'build'
 
 python -m PyInstaller `
@@ -12,7 +16,7 @@ python -m PyInstaller `
     --name UniversalGLBGrabber `
     --distpath $dist `
     --workpath $work `
-    --specpath $root `
+    --specpath (Join-Path $root '.build-spec') `
     $entry
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller failed with exit code $LASTEXITCODE"

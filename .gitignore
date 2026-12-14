@@ -3,14 +3,13 @@ __pycache__/
 
 # PyInstaller temporary output
 build/
+.build-spec/
+release-local/
 
 # Local validation exports
 bilingual_*_validation_*/
 final_validation_*/
-dist/*.glb
-dist/*.gltf
-dist/*.bin
-dist/*.json
+dist/
 
 # Local editor and OS files
 .vscode/

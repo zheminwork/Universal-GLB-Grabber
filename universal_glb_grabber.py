@@ -12,6 +12,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,9 +20,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import emersya_backend
+import browser_capture
+import glb_compat
 
 
-VERSION = "1.1.0"
+VERSION = "1.3.1"
 BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
@@ -51,6 +54,7 @@ class AssetCandidate:
     url: str
     kind: str
     source: str
+    data: bytes | None = None
 
 
 class Downloader:
@@ -239,6 +243,30 @@ def validate_glb_data(data: bytes) -> None:
         raise ValueError("GLB 文件头或长度无效 / Invalid GLB header or length.")
 
 
+def ikea_preview_url(url: str) -> str | None:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.hostname not in {"ikea.com", "www.ikea.com"}:
+        return None
+    match = re.fullmatch(r"/([a-z]{2})/([a-z]{2})/p/[^/]+-([0-9]{8})/?", parsed.path, flags=re.I)
+    if not match:
+        return None
+    country, language, article = match.groups()
+    return f"https://web-api.ikea.com/{country.lower()}/{language.lower()}/rotera/static/models/{article}-mini.glb"
+
+
+def find_ikea_preview(downloader: Downloader, url: str) -> list[AssetCandidate]:
+    preview_url = ikea_preview_url(url)
+    if not preview_url:
+        return []
+    log("检查 IKEA 公开预览 GLB / Checking IKEA public preview GLB")
+    try:
+        data, resolved, _ = downloader.get(preview_url)
+        validate_glb_data(data)
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+        return []
+    return [AssetCandidate(resolved, "glb", "ikea_preview", data)]
+
+
 def choose_output_path(output: str | None, name: str) -> Path:
     if output:
         path = Path(output).resolve()
@@ -345,6 +373,10 @@ def download_standard_asset(
     output: Path,
     referer: str | None,
 ) -> dict:
+    if asset.data is not None:
+        validate_glb_data(asset.data)
+        output.write_bytes(asset.data)
+        return {"mode": asset.source, "source": asset.url, "glb_bytes": len(asset.data)}
     log(f"读取资源 / Fetching asset: {asset.url}")
     data, final_url, _ = downloader.get(asset.url, referer)
     if asset.kind == "glb":
@@ -366,8 +398,6 @@ def choose_candidate(
     candidate_number: int | None,
     interactive: bool,
 ) -> AssetCandidate:
-    if not candidates:
-        raise ValueError("页面及其脚本中没有发现 .glb 或 .gltf 地址 / No .glb or .gltf URL was found in the page or its scripts.")
     print_candidates(candidates)
     if candidate_number is not None:
         if not 1 <= candidate_number <= len(candidates):
@@ -377,7 +407,10 @@ def choose_candidate(
         choice = input("选择要下载的编号（默认 1）/ Select an asset number (default 1):\n> ").strip()
         if choice:
             try:
-                return candidates[int(choice) - 1]
+                index = int(choice)
+                if 1 <= index <= len(candidates):
+                    return candidates[index - 1]
+                raise ValueError
             except (ValueError, IndexError) as exc:
                 raise ValueError("无效的资源编号 / Invalid asset number.") from exc
     if len(candidates) > 1:
@@ -387,6 +420,10 @@ def choose_candidate(
 
 def candidate_description(candidate: AssetCandidate) -> str:
     labels = [candidate.kind.upper()]
+    if candidate.source == "ikea_preview":
+        labels.append("IKEA 轻量预览 / IKEA lightweight preview")
+    elif candidate.source == "browser_capture":
+        labels.append("浏览器捕获 / Browser capture")
     lowered = candidate.url.lower()
     if "draco" in lowered:
         labels.append("Draco")
@@ -401,7 +438,10 @@ def candidate_description(candidate: AssetCandidate) -> str:
 
 def print_candidates(candidates: list[AssetCandidate]) -> None:
     if not candidates:
-        raise ValueError("页面及其脚本中没有发现 .glb 或 .gltf 地址 / No .glb or .gltf URL was found in the page or its scripts.")
+        raise ValueError(
+            "快速扫描未发现模型。若网页可以预览 3D，请用 --browser 重试 / "
+            "Quick scan found no model. If the page has a 3D preview, retry with --browser."
+        )
     log("发现的标准 glTF 资源 / Standard glTF assets found:")
     for index, candidate in enumerate(candidates, start=1):
         log(f"  {index}. [{candidate_description(candidate)}] {candidate.url}")
@@ -421,41 +461,133 @@ def run_emersya(args: argparse.Namespace) -> Path:
     return emersya_backend.extract_from_url(backend_args)
 
 
+def save_standard_asset(args, downloader, asset, name, referer):
+    output = choose_output_path(args.output, name + (" - Blender" if args.blender_compatible else ""))
+    if not args.blender_compatible:
+        return output, download_standard_asset(downloader, asset, output, referer)
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        original = Path(temp) / "source.glb"
+        report = download_standard_asset(downloader, asset, original, referer)
+        report.update(save_compatible(original, output))
+    return output, report
+
+
+def save_compatible(source: Path, output: Path) -> dict:
+    if source.resolve() == output.resolve() or (output.exists() and source.samefile(output)):
+        raise ValueError("兼容版必须另存为新文件 / Save the compatibility version to a new file")
+    log("正在转换 Blender 兼容版 / Converting for Blender")
+    with source.open("rb") as stream:
+        data = stream.read(glb_compat.MAX_BYTES + 1)
+    converted, stats = glb_compat.convert(data)
+    validate_glb_data(converted)
+    glb_compat.unpack_glb(converted)
+    # Commit only after decoding and validation; never leave a partial model behind.
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        prepared = Path(temp) / "converted.glb"
+        prepared.write_bytes(converted)
+        prepared.replace(output)
+    return {"compatibility": stats, "glb_bytes": len(converted)}
+
+
 def run(args: argparse.Namespace) -> Path | None:
+    if args.convert:
+        source = Path(args.convert).expanduser().resolve(strict=True)
+        output = choose_output_path(args.output or str(source.parent), source.stem + " - Blender")
+        report = {"mode": "local_conversion", "source": str(source), **save_compatible(source, output)}
+    else:
+        parsed = parse_remote_url(args.url)
+        if args.browser and Path(parsed.path).suffix.lower() not in (".glb", ".gltf"):
+            return run_browser(args)
+        result = run_remote(args)
+        if result is None or isinstance(result, Path):
+            return result
+        output, report = result
+    write_report(output, report)
+    log(f"\n完成 / Completed: {output}")
+    return output
+
+
+def write_report(output: Path, report: dict) -> None:
+    report.update({"tool": "Universal GLB Grabber", "tool_version": VERSION, "output": str(output)})
+    output.with_suffix(".json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def parse_remote_url(url: str):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
+        raise ValueError("请输入 HTTP(S) 网页或资源链接 / Enter an HTTP(S) page or asset URL.")
+    return parsed
+
+
+def run_browser(args):
+    with browser_capture.capture_glbs(
+        args.url, args.capture_seconds, args.timeout, args.auto_3d, log, validate_glb_data,
+        full_window=args.list_only or args.full_capture or args.candidate is not None,
+    ) as (title, captured):
+        candidates = [AssetCandidate(url, "glb", "browser_capture", data) for url, data in captured]
+        if not candidates:
+            raise ValueError(
+                "浏览器未捕获完整 GLB；请确认已点击 3D 预览，或延长 --capture-seconds / "
+                "No complete GLB was captured. Open the 3D preview or increase --capture-seconds."
+            )
+        if args.list_only:
+            print_candidates(candidates)
+            return None
+        interactive = args.interactive or sys.stdin.isatty()
+        if len(candidates) > 1 and args.candidate is None and not interactive:
+            print_candidates(candidates)
+            raise ValueError("有多个模型，请用 --candidate 选择 / Multiple models found; select one with --candidate.")
+        asset = choose_candidate(candidates, args.candidate, interactive)
+        output, report = save_standard_asset(
+            args, Downloader(args.timeout), asset, title or find_title("", args.url), None
+        )
+        write_report(output, report)
+    log(f"\n完成 / Completed: {output}")
+    return output
+
+
+def run_remote(args):
     downloader = Downloader(args.timeout)
     parsed = urllib.parse.urlparse(args.url)
     extension = Path(parsed.path).suffix.lower()
     if extension in (".glb", ".gltf"):
         kind = extension[1:]
-        output = choose_output_path(args.output, Path(parsed.path).stem or "model")
-        report = download_standard_asset(downloader, AssetCandidate(args.url, kind, "direct"), output, None)
+        asset = AssetCandidate(args.url, kind, "direct")
+        if args.list_only:
+            print_candidates([asset])
+            return None
+        return save_standard_asset(args, downloader, asset, Path(parsed.path).stem or "model", None)
     else:
         log(f"扫描页面 / Scanning page: {args.url}")
-        page, final_url, candidates = scan_page(
-            downloader,
-            args.url,
-            not args.no_scripts,
-            stop_on_emersya=args.candidate is None,
-        )
+        try:
+            page, final_url, candidates = scan_page(
+                downloader,
+                args.url,
+                not args.no_scripts,
+                stop_on_emersya=args.candidate is None,
+            )
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            candidates = find_ikea_preview(downloader, args.url)
+            if not candidates:
+                raise
+            page, final_url = "", args.url
         if looks_like_emersya(final_url, page) and args.candidate is None:
             if args.list_only:
                 log("这是受支持的 Vitra/Emersya 页面；模型路径需要解析项目文件后确定 / This is a supported Vitra/Emersya page; model paths are resolved from its project file.")
                 return None
             output = run_emersya(args)
+            if args.blender_compatible:
+                compatible = output.with_name(output.stem + " - Blender.glb")
+                return compatible, {"mode": "emersya_compatibility", "source": str(output), **save_compatible(output, compatible)}
             log(f"\n完成 / Completed: {output}")
             return output
+        if not candidates:
+            candidates = find_ikea_preview(downloader, final_url)
         if args.list_only:
             print_candidates(candidates)
             return None
         asset = choose_candidate(candidates, args.candidate, args.interactive)
-        output = choose_output_path(args.output, find_title(page, final_url))
-        report = download_standard_asset(downloader, asset, output, final_url)
-
-    report.update({"tool": "Universal GLB Grabber", "tool_version": VERSION, "output": str(output)})
-    report_path = output.with_suffix(".json")
-    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-    log(f"\n完成 / Completed: {output}")
-    return output
+        return save_standard_asset(args, downloader, asset, find_title(page, final_url), final_url)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -469,9 +601,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-h", "--help", action="help", help="显示帮助 / Show this help message and exit")
     parser.add_argument("url", nargs="?", help="网页、.glb 或 .gltf 链接 / Web page, .glb, or .gltf URL")
     parser.add_argument("-o", "--output", help="输出文件夹或 .glb 路径 / Output folder or .glb path")
+    parser.add_argument("--blender-compatible", action="store_true", help="解压 Draco 并将 WebP 转为 PNG / Decode Draco and convert WebP to PNG")
+    parser.add_argument("--convert", metavar="FILE", help="离线转换本地 GLB / Convert a local GLB offline")
     parser.add_argument("--candidate", type=int, help="选择资源编号 / Select a discovered asset by 1-based number")
     parser.add_argument("--list", dest="list_only", action="store_true", help="只列出资源 / List assets without downloading")
     parser.add_argument("--no-scripts", action="store_true", help="不扫描外链 JavaScript / Do not scan linked JavaScript files")
+    parser.add_argument("--browser", action="store_true", help="在独立浏览器窗口捕获已加载的 GLB / Capture loaded GLBs in a separate browser window")
+    parser.add_argument("--auto-3d", action="store_true", help="浏览器模式下尝试点击标准 3D 按钮 / Try clicking a standard 3D button in browser mode")
+    parser.add_argument("--capture-seconds", type=int, default=45, metavar="N", help="页面加载后最长捕获时长，1–300 秒 / Maximum capture duration after navigation, 1–300 seconds")
+    parser.add_argument("--full-capture", action="store_true", help="浏览器模式等待完整捕获时长 / Wait for the full capture window in browser mode")
     parser.add_argument("--sku", help="Vitra/Emersya 商品编号 / Vitra/Emersya article code")
     parser.add_argument("--filter", help="Emersya 网格名正则表达式 / Emersya geometry-name regular expression")
     parser.add_argument("--scale", default="auto", help="Emersya 坐标比例，默认 auto / Emersya coordinate scale; default: auto")
@@ -481,15 +619,31 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def interactive_arguments(args: argparse.Namespace) -> argparse.Namespace:
-    args.interactive = not args.url
+    args.interactive = not (args.url or args.convert)
     if args.interactive:
         log(f"Universal GLB Grabber v{VERSION}\n")
-        args.url = input("粘贴网页、GLB 或 glTF 链接 / Paste a web page, GLB, or glTF URL:\n> ").strip()
+        args.url = input("粘贴网页、资源链接或本地 GLB 路径 / Paste a page URL, asset URL, or local GLB path:\n> ").strip().strip('"')
         if not args.url:
             raise ValueError("没有输入链接 / No URL was entered.")
+        if not args.url.lower().startswith(("http://", "https://")) and Path(args.url).suffix.lower() == ".glb":
+            args.convert, args.url = args.url, None
+            output = input("输出路径（留空另存在原文件旁）/ Output path (blank: save beside the original):\n> ").strip().strip('"')
+            if output:
+                args.output = output
+            return args
         output = input("输出文件夹或 .glb 路径（留空使用当前目录）/ Output folder or .glb path (blank: current folder):\n> ").strip()
         if output:
             args.output = output
+        if not args.browser and Path(urllib.parse.urlsplit(args.url).path).suffix.lower() not in {".glb", ".gltf"}:
+            mode = input("模式 / Mode: [1] 快速扫描 / Quick scan (默认 / default)  [2] 浏览器捕获 / Browser capture\n> ").strip()
+            if mode not in {"", "1", "2"}:
+                raise ValueError("请选择 1 或 2 / Choose 1 or 2.")
+            args.browser = mode == "2"
+        if not args.blender_compatible:
+            mode = input("导出 / Export: [1] Blender 兼容 / Blender compatible (默认 / default)  [2] 原始 / Original\n> ").strip()
+            if mode not in {"", "1", "2"}:
+                raise ValueError("请选择 1 或 2 / Choose 1 or 2.")
+            args.blender_compatible = mode != "2"
     return args
 
 
@@ -498,8 +652,16 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    args = interactive_arguments(build_parser().parse_args(argv))
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not 1 <= args.capture_seconds <= 300 or args.timeout < 1:
+        parser.error("时长无效 / Invalid duration: --capture-seconds 1–300; --timeout >= 1.")
+    if (args.auto_3d or args.full_capture) and not args.browser:
+        parser.error("--auto-3d / --full-capture 需要 / require --browser.")
+    if args.convert and (args.url or args.browser or args.list_only or args.candidate is not None):
+        parser.error("--convert 只能用于本地文件 / --convert is for a local file only.")
     try:
+        args = interactive_arguments(args)
         run(args)
         return 0
     except KeyboardInterrupt:
