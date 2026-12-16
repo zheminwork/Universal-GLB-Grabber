@@ -25,6 +25,8 @@ Find glTF models in public web pages and asset URLs, then save them as self-cont
 
 ## 使用方法 / Usage
 
+想在当前 Chrome 标签页直接抓取？见 [Chrome 插件 / Chrome extension](chrome-extension/README.md)。
+
 双击 `UniversalGLBGrabber.exe`，粘贴网页、GLB 或 glTF 链接，然后按提示选择资源。
 
 Double-click `UniversalGLBGrabber.exe`, paste a web page, GLB, or glTF URL, then select an asset when prompted.

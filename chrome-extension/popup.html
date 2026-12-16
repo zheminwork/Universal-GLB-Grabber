@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Universal GLB Grabber</title>
+<style>
+  body{font:14px system-ui,sans-serif;width:320px;padding:14px;margin:0;color:#1c2733}
+  h1{font-size:17px;margin:0 0 8px}
+  p{line-height:1.45;overflow-wrap:anywhere}
+  button{border:0;border-radius:6px;padding:8px 12px;background:#1b4baa;color:white;cursor:pointer}
+  button:disabled{opacity:.5;cursor:default}
+  small{display:block;margin-top:12px;color:#4a5360}
+  #loaded{display:block;width:100%;margin-bottom:8px}
+  #list{max-height:260px;overflow:auto;margin:8px 0}
+  #list button{display:block;width:100%;margin-bottom:4px;text-align:left;overflow-wrap:anywhere;background:#ecf1f8;color:#1b3865}
+</style>
+<h1>Universal GLB Grabber</h1>
+<button id="loaded">查找已加载模型 / Find loaded models</button>
+<p id="results" role="status" hidden></p>
+<div id="list"></div>
+<p id="status" role="status"></p>
+<button id="start">开始捕获 / Start capture</button>
+<button id="stop" hidden>停止 / Stop</button>
+<small>仅监听当前标签页 · 不关闭网页<br>Current tab only · Keeps your tab open</small>
+<script type="module" src="popup.js"></script>
+</html>

@@ -1,8 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from pathlib import Path
+
+root = Path(SPECPATH)
 
 a = Analysis(
-    ['C:\\Users\\Zhemin\\Documents\\New project\\universal_glb_grabber\\universal_glb_grabber.py'],
+    [str(root / 'universal_glb_grabber.py')],
     pathex=[],
     binaries=[],
     datas=[],
@@ -23,6 +26,7 @@ exe = EXE(
     a.datas,
     [],
     name='UniversalGLBGrabber',
+    icon=str(root / 'assets' / 'UniversalGLBGrabber.ico'),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

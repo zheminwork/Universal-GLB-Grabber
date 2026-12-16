@@ -7,6 +7,7 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $entry = Join-Path $root 'universal_glb_grabber.py'
 $dist = $OutputDirectory
 $work = Join-Path $root 'build'
+$icon = Join-Path $root 'assets\UniversalGLBGrabber.ico'
 
 python -m PyInstaller `
     --noconfirm `
@@ -14,6 +15,7 @@ python -m PyInstaller `
     --onefile `
     --console `
     --name UniversalGLBGrabber `
+    --icon $icon `
     --distpath $dist `
     --workpath $work `
     --specpath (Join-Path $root '.build-spec') `
